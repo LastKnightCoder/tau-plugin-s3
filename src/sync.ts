@@ -1,6 +1,7 @@
 import {
   S3Client,
   DeleteObjectsCommand,
+  DeleteObjectCommand,
   PutObjectCommand,
   ListObjectsV2Command,
   GetObjectCommand,
@@ -109,6 +110,32 @@ export class S3SyncProvider implements SyncProvider {
   async deleteObjects(names: readonly string[]) {
     const deleted = deletionNames(names, this.prefix);
     if (!deleted.length) return { deleted };
+    const client = this.client();
+    try {
+      // 单个键用标准 DELETE，避免要求兼容存储支持批删 XML。
+      if (deleted.length === 1) {
+        await client.send(
+          new DeleteObjectCommand({ Bucket: this.config.bucket, Key: this.key(deleted[0]) })
+        );
+      } else {
+        await this.removeBatch(client, deleted);
+      }
+      return { deleted };
+    } catch (error) {
+      const { name, $metadata } = error as {
+        name?: string;
+        $metadata?: { httpStatusCode?: number };
+      };
+      if ($metadata?.httpStatusCode === 403 || name === "AccessDenied" || name === "Forbidden")
+        throw new Error("REPLICA_DELETE_FORBIDDEN");
+      if (name === "NoSuchKey" || ($metadata?.httpStatusCode === 404 && name !== "NoSuchBucket"))
+        return { deleted };
+      throw error;
+    } finally {
+      client.destroy();
+    }
+  }
+  private async removeBatch(client: S3Client, deleted: readonly string[]) {
     const keys = new Set(deleted.map(name => this.key(name)));
     const command = new DeleteObjectsCommand({
       Bucket: this.config.bucket,
@@ -125,35 +152,17 @@ export class S3SyncProvider implements SyncProvider {
       },
       { step: "build", name: "deleteContentMd5" }
     );
-    const client = this.client();
-    try {
-      const result = await client.send(command);
-      if (
-        result.Errors?.some(item => ["AccessDenied", "Forbidden", "403"].includes(item.Code ?? ""))
-      )
-        throw new Error("REPLICA_DELETE_FORBIDDEN");
-      for (const item of result.Errors ?? []) {
-        if (!["NoSuchKey", "NotFound", "404"].includes(item.Code ?? ""))
-          throw new Error("REPLICA_DELETE_UNCONFIRMED");
-      }
-      for (const item of [...(result.Deleted ?? []), ...(result.Errors ?? [])]) {
-        if (!item.Key || !keys.delete(item.Key)) throw new Error("REPLICA_DELETE_INVALID");
-      }
-      if (keys.size) throw new Error("REPLICA_DELETE_UNCONFIRMED");
-      return { deleted };
-    } catch (error) {
-      const { name, $metadata } = error as {
-        name?: string;
-        $metadata?: { httpStatusCode?: number };
-      };
-      if ($metadata?.httpStatusCode === 403 || name === "AccessDenied" || name === "Forbidden")
-        throw new Error("REPLICA_DELETE_FORBIDDEN");
-      if (name === "NoSuchKey" || ($metadata?.httpStatusCode === 404 && name !== "NoSuchBucket"))
-        return { deleted };
-      throw error;
-    } finally {
-      client.destroy();
+    const result = await client.send(command);
+    if (result.Errors?.some(item => ["AccessDenied", "Forbidden", "403"].includes(item.Code ?? "")))
+      throw new Error("REPLICA_DELETE_FORBIDDEN");
+    for (const item of result.Errors ?? []) {
+      if (!["NoSuchKey", "NotFound", "404"].includes(item.Code ?? ""))
+        throw new Error("REPLICA_DELETE_UNCONFIRMED");
     }
+    for (const item of [...(result.Deleted ?? []), ...(result.Errors ?? [])]) {
+      if (!item.Key || !keys.delete(item.Key)) throw new Error("REPLICA_DELETE_INVALID");
+    }
+    if (keys.size) throw new Error("REPLICA_DELETE_UNCONFIRMED");
   }
   uploadFile(name: string, content: Uint8Array): Promise<boolean> {
     return this.put(name, content, false);

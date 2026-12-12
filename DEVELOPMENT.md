@@ -30,4 +30,4 @@ pnpm build
 
 README面向用户并随ZIP分发。不要在源码、日志或测试夹具中放真实凭据。真实服务验证使用专用前缀；不通过查询后覆盖模拟条件创建，不在插件中实现版本和冲突引擎。
 
-`deleteObjects` 每批最多 256 个相对路径。签名前对实际 XML 添加 Content-MD5，逐项核对删除结果。对象缺失可重试，拒绝删除时抛出 `REPLICA_DELETE_FORBIDDEN`。
+`deleteObjects` 每批最多 256 个相对路径。单个对象使用 DELETE，多个对象在签名前对实际 XML 添加 Content-MD5，逐项核对删除结果。对象缺失可重试，拒绝删除时抛出 `REPLICA_DELETE_FORBIDDEN`。

@@ -59,6 +59,12 @@ beforeEach(async () => {
           "</ListBucketResult>"
       );
     }
+    if (req.method === "DELETE") {
+      if (key.endsWith("/forbidden")) return fail(403, "AccessDenied");
+      if (!objects.delete(key)) return fail(404, "NoSuchKey");
+      res.writeHead(204);
+      return res.end();
+    }
     if (req.method === "POST" && url.searchParams.has("delete")) {
       const chunks: Buffer[] = [];
       for await (const part of req) chunks.push(Buffer.from(part));
@@ -67,7 +73,6 @@ beforeEach(async () => {
         return fail(400, "BadDigest");
       const keys = [...body.toString().matchAll(/<Key>(.*?)<\/Key>/g)].map(match => match[1]);
       if (keys.includes("sync/forbidden")) return fail(403, "AccessDenied");
-      if (keys.includes("sync/gone")) return fail(404, "NoSuchKey");
       res.setHeader("Content-Type", "application/xml");
       const results = keys.map(key => {
         if (key.endsWith("/foreign")) return "<Deleted><Key>outside</Key></Deleted>";
@@ -203,17 +208,32 @@ it("整批路径验证在首个删除前完成，不能越界或超过 256 项",
   expect(requests).toEqual([]);
 });
 
+it("单个对象按原路径删除，重复删除成功且拒绝不记为已删", async () => {
+  await provider.uploadFile("folder/key", bytes("one"));
+  await provider.uploadFile("forbidden", bytes("two"));
+  expect(await provider.deleteObjects(["folder/key"])).toEqual({ deleted: ["folder/key"] });
+  expect(objects.has("sync/folder/key")).toBe(false);
+  expect(await provider.deleteObjects(["folder/key"])).toEqual({ deleted: ["folder/key"] });
+  await expect(provider.deleteObjects(["forbidden"])).rejects.toThrow("REPLICA_DELETE_FORBIDDEN");
+  expect(objects.get("sync/forbidden")).toEqual(Buffer.from("two"));
+});
+
 it("批删校验实际请求体，缺失项幂等，部分拒绝不伪造整批回执", async () => {
   await provider.uploadFile("a", bytes("old"));
   await provider.uploadFile("keep", bytes("keep"));
   expect(await provider.deleteObjects(["a", "missing"])).toEqual({ deleted: ["a", "missing"] });
   expect(objects.has("sync/a")).toBe(false);
-  expect(await provider.deleteObjects(["gone"])).toEqual({ deleted: ["gone"] });
-  await expect(provider.deleteObjects(["forbidden"])).rejects.toThrow("REPLICA_DELETE_FORBIDDEN");
+  await expect(provider.deleteObjects(["forbidden", "a"])).rejects.toThrow(
+    "REPLICA_DELETE_FORBIDDEN"
+  );
   await expect(provider.deleteObjects(["missing", "denied"])).rejects.toThrow(
     "REPLICA_DELETE_FORBIDDEN"
   );
-  await expect(provider.deleteObjects(["busy"])).rejects.toThrow("REPLICA_DELETE_UNCONFIRMED");
-  await expect(provider.deleteObjects(["foreign"])).rejects.toThrow("REPLICA_DELETE_INVALID");
+  await expect(provider.deleteObjects(["missing", "busy"])).rejects.toThrow(
+    "REPLICA_DELETE_UNCONFIRMED"
+  );
+  await expect(provider.deleteObjects(["missing", "foreign"])).rejects.toThrow(
+    "REPLICA_DELETE_INVALID"
+  );
   expect(objects.get("sync/keep")).toEqual(Buffer.from("keep"));
 });
