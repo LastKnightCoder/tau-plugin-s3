@@ -24,8 +24,10 @@ pnpm test
 pnpm build
 ```
 
-产物为 `dist/tau.sync-s3-0.2.0.zip`。需要SDK0.10.0和支持渲染端同步注册的Tau 0.59.0构建。单元测试仅访问本机测试服务，不读取真实凭据。
+产物为 `dist/tau.sync-s3-<版本>.zip`。需要SDK0.10.0和支持渲染端同步注册的Tau 0.59.0构建。单元测试仅访问本机测试服务，不读取真实凭据。
 
-`src/index.tsx`在activate中注册配置表单和同步提供方，`src/sync.ts`是同一渲染入口导入的普通模块，实现五个存储方法。S3 SDK按浏览器目标打包，HTTP传输使用context.fetch；没有sync.js后台入口，不依赖Node Buffer或宿主node_modules。公开SDK通过npm别名安装为`@tau/plugins`、`@tau/ui`，必须保留构建脚本的external配置。接口详见模板仓库的[SYNC.md](https://github.com/LastKnightCoder/tau-plugin-template/blob/main/SYNC.md)。
+`src/index.tsx`在activate中注册配置表单和同步提供方，`src/sync.ts`是同一渲染入口导入的普通模块，实现存储读写、列举和删除。S3 SDK按浏览器目标打包，HTTP传输使用context.fetch；没有sync.js后台入口，不依赖Node Buffer或宿主node_modules。公开SDK通过npm别名安装为`@tau/plugins`、`@tau/ui`，必须保留构建脚本的external配置。接口详见模板仓库的[SYNC.md](https://github.com/LastKnightCoder/tau-plugin-template/blob/main/SYNC.md)。
 
 README面向用户并随ZIP分发。不要在源码、日志或测试夹具中放真实凭据。真实服务验证使用专用前缀；不通过查询后覆盖模拟条件创建，不在插件中实现版本和冲突引擎。
+
+`deleteObjects` 每批最多 256 个相对路径。签名前对实际 XML 添加 Content-MD5，逐项核对删除结果。对象缺失可重试，拒绝删除时抛出 `REPLICA_DELETE_FORBIDDEN`。

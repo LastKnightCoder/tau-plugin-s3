@@ -1,12 +1,30 @@
 import {
   S3Client,
+  DeleteObjectsCommand,
   PutObjectCommand,
   ListObjectsV2Command,
   GetObjectCommand,
   HeadObjectCommand,
 } from "@aws-sdk/client-s3";
+import { Md5 } from "@smithy/md5-js";
 import type { SyncProvider, RemoteFileInfo } from "@tau/plugins/sync";
 import type { HttpRequest, HttpHandlerOptions } from "@smithy/types";
+
+function deletionNames(names: readonly string[], prefix: string) {
+  if (!Array.isArray(names) || names.length > 256 || new Set(names).size !== names.length)
+    throw new Error("REPLICA_DELETE_INVALID");
+  for (const name of prefix ? [prefix, ...names] : names) {
+    if (
+      typeof name !== "string" ||
+      !name ||
+      name.length > 4096 ||
+      /[\\:%?#\u0000-\u001f\u007f]/.test(name) ||
+      name.split("/").some(part => !part || part === "." || part === "..")
+    )
+      throw new Error("REPLICA_DELETE_INVALID");
+  }
+  return [...names];
+}
 
 interface Config {
   accessKeyId: string;
@@ -82,10 +100,60 @@ export class S3SyncProvider implements SyncProvider {
       },
     });
   }
+  private get prefix() {
+    return this.config.pathPrefix.replace(/^\/+|\/+$/g, "");
+  }
   private key(name: string) {
-    return this.config.pathPrefix
-      ? this.config.pathPrefix.replaceAll(/\/$|^\//g, "") + "/" + name
-      : name;
+    return this.prefix ? this.prefix + "/" + name : name;
+  }
+  async deleteObjects(names: readonly string[]) {
+    const deleted = deletionNames(names, this.prefix);
+    if (!deleted.length) return { deleted };
+    const keys = new Set(deleted.map(name => this.key(name)));
+    const command = new DeleteObjectsCommand({
+      Bucket: this.config.bucket,
+      Delete: { Objects: [...keys].map(Key => ({ Key })), Quiet: false },
+    });
+    // 在签名前对 SDK 序列化后的 XML 求摘要，兼容只接受 Content-MD5 的服务。
+    command.middlewareStack.add(
+      next => async args => {
+        const request = args.request as HttpRequest;
+        const hash = new Md5();
+        hash.update(request.body);
+        request.headers["content-md5"] = btoa(String.fromCharCode(...(await hash.digest())));
+        return next(args);
+      },
+      { step: "build", name: "deleteContentMd5" }
+    );
+    const client = this.client();
+    try {
+      const result = await client.send(command);
+      if (
+        result.Errors?.some(item => ["AccessDenied", "Forbidden", "403"].includes(item.Code ?? ""))
+      )
+        throw new Error("REPLICA_DELETE_FORBIDDEN");
+      for (const item of result.Errors ?? []) {
+        if (!["NoSuchKey", "NotFound", "404"].includes(item.Code ?? ""))
+          throw new Error("REPLICA_DELETE_UNCONFIRMED");
+      }
+      for (const item of [...(result.Deleted ?? []), ...(result.Errors ?? [])]) {
+        if (!item.Key || !keys.delete(item.Key)) throw new Error("REPLICA_DELETE_INVALID");
+      }
+      if (keys.size) throw new Error("REPLICA_DELETE_UNCONFIRMED");
+      return { deleted };
+    } catch (error) {
+      const { name, $metadata } = error as {
+        name?: string;
+        $metadata?: { httpStatusCode?: number };
+      };
+      if ($metadata?.httpStatusCode === 403 || name === "AccessDenied" || name === "Forbidden")
+        throw new Error("REPLICA_DELETE_FORBIDDEN");
+      if (name === "NoSuchKey" || ($metadata?.httpStatusCode === 404 && name !== "NoSuchBucket"))
+        return { deleted };
+      throw error;
+    } finally {
+      client.destroy();
+    }
   }
   uploadFile(name: string, content: Uint8Array): Promise<boolean> {
     return this.put(name, content, false);
@@ -154,6 +222,7 @@ export class S3SyncProvider implements SyncProvider {
     const files: RemoteFileInfo[] = [];
     try {
       client = this.client();
+      const seen = new Set<string>();
       let cursor: string | undefined;
       do {
         const page = await client.send(
@@ -164,7 +233,13 @@ export class S3SyncProvider implements SyncProvider {
           })
         );
         for (const item of page.Contents ?? []) {
-          if (!item.Key || item.Key.endsWith("/") || !item.Key.startsWith(root)) continue;
+          if (
+            !item.Key ||
+            item.Key.endsWith("/") ||
+            !item.Key.startsWith(combined) ||
+            item.Key === root
+          )
+            continue;
           const relative = item.Key.slice(root.length);
           files.push({
             name: relative.split("/").filter(Boolean).pop() || relative,
@@ -173,7 +248,9 @@ export class S3SyncProvider implements SyncProvider {
             lastModified: item.LastModified?.getTime(),
           });
         }
-        cursor = page.IsTruncated ? page.NextContinuationToken || undefined : undefined;
+        cursor = page.IsTruncated ? page.NextContinuationToken : undefined;
+        if (page.IsTruncated && (!cursor || seen.has(cursor))) throw new Error("SYNC_LIST_INVALID");
+        if (cursor) seen.add(cursor);
       } while (cursor);
       return files;
     } finally {

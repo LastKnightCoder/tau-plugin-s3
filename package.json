@@ -13,19 +13,20 @@
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.948.0",
+    "@smithy/md5-js": "4.5.2",
+    "@tau/plugins": "npm:@xiongtao.xt/tau-plugins@0.77.0",
     "@tau/ui": "npm:@xiongtao.xt/tau-ui@0.7.1",
     "react": "19.2.0",
-    "react-dom": "19.2.0",
-    "@tau/plugins": "npm:@xiongtao.xt/tau-plugins@0.63.0"
+    "react-dom": "19.2.0"
   },
   "devDependencies": {
     "@smithy/types": "4.19.0",
     "@types/node": "^24.0.0",
-    "typescript": "5.8.3",
-    "vitest": "^3.2.4",
-    "esbuild": "0.25.12",
-    "adm-zip": "0.5.16",
     "@types/react": "19.2.0",
-    "@types/react-dom": "19.2.0"
+    "@types/react-dom": "19.2.0",
+    "adm-zip": "0.5.16",
+    "esbuild": "0.25.12",
+    "typescript": "5.8.3",
+    "vitest": "^3.2.4"
   }
 }

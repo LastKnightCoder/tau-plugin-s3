@@ -1,9 +1,9 @@
+import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createS3SyncProvider } from "./sync";
-import type { SyncProvider } from "@tau/plugins/sync";
 
-let server: Server, provider: SyncProvider;
+let server: Server, provider: ReturnType<typeof createS3SyncProvider>;
 const transport = vi.fn(globalThis.fetch);
 const objects = new Map<string, Buffer>();
 const requests: {
@@ -58,6 +58,31 @@ beforeEach(async () => {
             .join("") +
           "</ListBucketResult>"
       );
+    }
+    if (req.method === "POST" && url.searchParams.has("delete")) {
+      const chunks: Buffer[] = [];
+      for await (const part of req) chunks.push(Buffer.from(part));
+      const body = Buffer.concat(chunks);
+      if (createHash("md5").update(body).digest("base64") !== req.headers["content-md5"])
+        return fail(400, "BadDigest");
+      const keys = [...body.toString().matchAll(/<Key>(.*?)<\/Key>/g)].map(match => match[1]);
+      if (keys.includes("sync/forbidden")) return fail(403, "AccessDenied");
+      if (keys.includes("sync/gone")) return fail(404, "NoSuchKey");
+      res.setHeader("Content-Type", "application/xml");
+      const results = keys.map(key => {
+        if (key.endsWith("/foreign")) return "<Deleted><Key>outside</Key></Deleted>";
+        const code = key.endsWith("/denied")
+          ? "AccessDenied"
+          : key.endsWith("/busy")
+            ? "InternalError"
+            : objects.delete(key)
+              ? undefined
+              : "NoSuchKey";
+        return code
+          ? "<Error><Key>" + key + "</Key><Code>" + code + "</Code></Error>"
+          : "<Deleted><Key>" + key + "</Key></Deleted>";
+      });
+      return res.end("<DeleteResult>" + results.join("") + "</DeleteResult>");
     }
     if (req.method === "PUT") {
       const chunks: Buffer[] = [];
@@ -166,4 +191,29 @@ it("连续分块 PUT 完成后控制响应已释放", async () => {
     const response = (await item.result.value) as Response;
     if (response.body) expect(response.bodyUsed).toBe(true);
   }
+});
+
+it("整批路径验证在首个删除前完成，不能越界或超过 256 项", async () => {
+  for (const name of ["../x", "a/./b", "/x", "x/", "a//b", "a\\b", "%2e%2e/x", "x\0"]) {
+    await expect(provider.deleteObjects(["safe", name])).rejects.toThrow("REPLICA_DELETE_INVALID");
+  }
+  await expect(
+    provider.deleteObjects(Array.from({ length: 257 }, (_, i) => String(i)))
+  ).rejects.toThrow("REPLICA_DELETE_INVALID");
+  expect(requests).toEqual([]);
+});
+
+it("批删校验实际请求体，缺失项幂等，部分拒绝不伪造整批回执", async () => {
+  await provider.uploadFile("a", bytes("old"));
+  await provider.uploadFile("keep", bytes("keep"));
+  expect(await provider.deleteObjects(["a", "missing"])).toEqual({ deleted: ["a", "missing"] });
+  expect(objects.has("sync/a")).toBe(false);
+  expect(await provider.deleteObjects(["gone"])).toEqual({ deleted: ["gone"] });
+  await expect(provider.deleteObjects(["forbidden"])).rejects.toThrow("REPLICA_DELETE_FORBIDDEN");
+  await expect(provider.deleteObjects(["missing", "denied"])).rejects.toThrow(
+    "REPLICA_DELETE_FORBIDDEN"
+  );
+  await expect(provider.deleteObjects(["busy"])).rejects.toThrow("REPLICA_DELETE_UNCONFIRMED");
+  await expect(provider.deleteObjects(["foreign"])).rejects.toThrow("REPLICA_DELETE_INVALID");
+  expect(objects.get("sync/keep")).toEqual(Buffer.from("keep"));
 });
