@@ -17,7 +17,7 @@
       "keywords": ["S3", "MinIO", "R2", "backup"]
     }
   },
-  "version": "0.5.0",
+  "version": "0.5.1",
   "targets": {
     "desktop": {
       "minAppVersion": "0.77.0"
