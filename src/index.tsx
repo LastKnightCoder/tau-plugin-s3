@@ -11,9 +11,10 @@ export default definePlugin({
   create: () => ({
     activate(context) {
       context.sync.register({
+        ...{ background: "scoped-fetch-v1" as const },
         id: context.pluginId,
         name: "S3",
-        create: config => createS3SyncProvider(config, context.fetch),
+        create: (config, sessionFetch = context.fetch) => createS3SyncProvider(config, sessionFetch),
       });
       context.settings.register({ id: "sync", title: "S3", target: "sync", form });
     },
