@@ -11,6 +11,28 @@ import { Md5 } from "@smithy/md5-js";
 import type { SyncProvider, RemoteFileInfo } from "@tau/plugins/sync";
 import type { HttpRequest, HttpHandlerOptions } from "@smithy/types";
 
+const writeMarker = ".tau-conditional-write-v1";
+
+class ConditionalHttpError extends Error {
+  constructor(
+    readonly status: number,
+    headers: Headers
+  ) {
+    const retry = headers.get("Retry-After")?.trim();
+    const serverTime = Date.parse(headers.get("Date") ?? "");
+    const now = Number.isFinite(serverTime) ? serverTime : Date.now();
+    const seconds =
+      retry && /^\d+$/.test(retry)
+        ? Number(retry)
+        : Math.ceil((Date.parse(retry ?? "") - now) / 1000);
+    const hint =
+      (status === 429 || status === 503) && Number.isSafeInteger(seconds) && seconds > 0
+        ? ": Retry-After=" + seconds
+        : "";
+    super("REPLICA_HTTP_" + status + hint);
+  }
+}
+
 function deletionNames(names: readonly string[], prefix: string) {
   if (!Array.isArray(names) || names.length > 256 || new Set(names).size !== names.length)
     throw new Error("REPLICA_DELETE_INVALID");
@@ -54,9 +76,11 @@ export class S3SyncProvider implements SyncProvider {
     private readonly config: Config,
     private readonly fetch: typeof globalThis.fetch
   ) {}
-  private client() {
+  private conditionCheck?: Promise<void>;
+  private client(conditional = false) {
     return new S3Client({
       region: this.config.region,
+      ...(conditional ? { maxAttempts: 1 } : {}),
       credentials: {
         accessKeyId: this.config.accessKeyId,
         secretAccessKey: this.config.secretAccessKey,
@@ -88,6 +112,11 @@ export class S3SyncProvider implements SyncProvider {
             body,
             signal: options.abortSignal as AbortSignal | undefined,
           });
+          // 兼容端点可能只返回状态码，不让 SDK 的响应解析掩盖失败原因。
+          if (conditional && !response.ok) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new ConditionalHttpError(response.status, response.headers);
+          }
           const empty = request.method === "HEAD" || (request.method === "PUT" && response.ok);
           if (empty) await response.body?.cancel().catch(() => undefined);
           return {
@@ -164,13 +193,7 @@ export class S3SyncProvider implements SyncProvider {
     }
     if (keys.size) throw new Error("REPLICA_DELETE_UNCONFIRMED");
   }
-  uploadFile(name: string, content: Uint8Array): Promise<boolean> {
-    return this.put(name, content, false);
-  }
-  createFileIfAbsent(name: string, content: Uint8Array): Promise<boolean> {
-    return this.put(name, content, true);
-  }
-  private async put(name: string, content: Uint8Array, createOnly: boolean) {
+  async uploadFile(name: string, content: Uint8Array): Promise<boolean> {
     let client: S3Client | undefined;
     try {
       client = this.client();
@@ -179,15 +202,82 @@ export class S3SyncProvider implements SyncProvider {
           Bucket: this.config.bucket,
           Key: this.key(name),
           Body: content,
-          ...(createOnly ? { IfNoneMatch: "*" } : {}),
         })
       );
       return true;
     } catch {
-      // 沿用桌面返回false的控制流，发布者仍会读取后继记录确认结果。
       return false;
     } finally {
       client?.destroy();
+    }
+  }
+  private async conditionalPut(client: S3Client, name: string, content: Uint8Array) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await client.send(
+          new PutObjectCommand({
+            Bucket: this.config.bucket,
+            Key: this.key(name),
+            Body: content,
+            IfNoneMatch: "*",
+          })
+        );
+        return true;
+      } catch (error) {
+        if (error instanceof ConditionalHttpError) {
+          if (error.status === 412) return false;
+          if (error.status === 409 && attempt < 2) continue;
+        }
+        throw error;
+      }
+    }
+  }
+  private async checkCondition(client: S3Client) {
+    if (this.prefix.split("/").some(part => part === "." || part === ".."))
+      throw new Error("REPLICA_CONDITIONAL_WRITE_UNAVAILABLE: S3 同步目录不能包含 . 或 .. 路径段");
+    const key = this.key(writeMarker);
+    const empty = new Uint8Array();
+    const inspect = async () => {
+      const object = await client.send(
+        new HeadObjectCommand({ Bucket: this.config.bucket, Key: key })
+      );
+      if (object.ContentLength !== 0)
+        throw new Error(
+          "REPLICA_CONDITIONAL_WRITE_UNAVAILABLE: S3 防覆盖检测路径已被占用，请检查同步目录"
+        );
+    };
+    try {
+      await inspect();
+    } catch (error) {
+      if (!(error instanceof ConditionalHttpError && error.status === 404)) throw error;
+      // 另一设备也可能正在初始化标记。写入前只允许使用已确认为空的专用对象。
+      await this.conditionalPut(client, writeMarker, empty);
+      await inspect();
+    }
+    if (await this.conditionalPut(client, writeMarker, empty))
+      throw new Error("REPLICA_CONDITIONAL_WRITE_UNAVAILABLE: S3 服务未阻止重复写入，已停止同步");
+  }
+  async createFileIfAbsent(name: string, content: Uint8Array): Promise<boolean> {
+    const client = this.client(true);
+    try {
+      if (this.config.endpoint) {
+        this.conditionCheck ??= this.checkCondition(client).catch(error => {
+          this.conditionCheck = undefined;
+          if (error instanceof ConditionalHttpError)
+            throw new Error("REPLICA_CONDITIONAL_WRITE_UNAVAILABLE: " + error.message);
+          if (
+            error instanceof Error &&
+            (error.name === "AbortError" ||
+              error.message.startsWith("REPLICA_CONDITIONAL_WRITE_UNAVAILABLE:"))
+          )
+            throw error;
+          throw new Error("REPLICA_CONDITIONAL_WRITE_UNAVAILABLE: 无法验证 S3 防覆盖能力");
+        });
+        await this.conditionCheck;
+      }
+      return await this.conditionalPut(client, name, content);
+    } finally {
+      client.destroy();
     }
   }
   async downloadFile(name: string): Promise<Uint8Array> {
@@ -246,7 +336,8 @@ export class S3SyncProvider implements SyncProvider {
             !item.Key ||
             item.Key.endsWith("/") ||
             !item.Key.startsWith(combined) ||
-            item.Key === root
+            item.Key === root ||
+            (this.config.endpoint && item.Key === root + writeMarker && item.Size === 0)
           )
             continue;
           const relative = item.Key.slice(root.length);

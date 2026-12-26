@@ -6,6 +6,8 @@ import { createS3SyncProvider } from "./sync";
 let server: Server, provider: ReturnType<typeof createS3SyncProvider>;
 const transport = vi.fn(globalThis.fetch);
 const objects = new Map<string, Buffer>();
+const marker = "sync/.tau-conditional-write-v1";
+let ignoreCondition = false;
 const requests: {
   method: string;
   key: string;
@@ -17,6 +19,7 @@ beforeEach(async () => {
   transport.mockClear();
   objects.clear();
   requests.length = 0;
+  ignoreCondition = false;
   server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     const key = decodeURIComponent(url.pathname.replace(/^\/bucket\//, ""));
@@ -92,7 +95,20 @@ beforeEach(async () => {
     if (req.method === "PUT") {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
-      if (req.headers["if-none-match"] === "*" && objects.has(key))
+      if (key === "sync/conflict" || (key === "sync/race" && !objects.has(key))) {
+        if (key === "sync/race") objects.set(key, Buffer.from("winner"));
+        return fail(409, "ConditionalRequestConflict");
+      }
+      if (key === "sync/busy") {
+        res.setHeader("Retry-After", "1");
+        return fail(503, "ServiceUnavailable");
+      }
+      if (key === "sync/clock-skew") {
+        res.setHeader("Date", "Sat, 01 Jan 2000 00:00:00 GMT");
+        res.setHeader("Retry-After", "Sat, 01 Jan 2000 00:03:30 GMT");
+        return fail(503, "ServiceUnavailable");
+      }
+      if (!ignoreCondition && req.headers["if-none-match"] === "*" && objects.has(key))
         return fail(412, "PreconditionFailed");
       objects.set(key, Buffer.concat(chunks));
       res.setHeader("ETag", '"test"');
@@ -105,9 +121,12 @@ beforeEach(async () => {
     res.end(req.method === "HEAD" ? undefined : content);
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  provider = openProvider("/sync");
+});
+function openProvider(pathPrefix: string) {
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("test server");
-  provider = createS3SyncProvider(
+  return createS3SyncProvider(
     {
       endpoint: "http://127.0.0.1:" + address.port,
       bucket: "bucket",
@@ -115,11 +134,11 @@ beforeEach(async () => {
       accessKeyId: "test-only",
       secretAccessKey: "test-only",
       urlStyle: "path",
-      pathPrefix: "/sync",
+      pathPrefix,
     },
     transport
   );
-});
+}
 afterEach(async () => {
   server.closeAllConnections();
   await new Promise<void>((resolve, reject) =>
@@ -143,15 +162,99 @@ it("私有桶读写均使用签名，普通覆盖不加条件头", async () => {
       .every(item => item.signed)
   ).toBe(true);
 });
-it("条件创建返回boolean，冲突或请求失败沿用false，不覆盖已有对象", async () => {
+it("自定义端点的并发首写共用一次条件验证，业务冲突不覆盖已有对象", async () => {
   const result = await Promise.all(
     ["one", "two"].map(value => provider.createFileIfAbsent("head", bytes(value)))
   );
   expect(result.filter(Boolean)).toHaveLength(1);
   expect(["one", "two"]).toContain(objects.get("sync/head")?.toString());
-  expect(requests.every(item => item.condition === "*")).toBe(true);
-  expect(await provider.createFileIfAbsent("unsupported", bytes("test"))).toBe(false);
+  expect(objects.get(marker)).toEqual(Buffer.alloc(0));
+  const puts = requests.filter(item => item.method === "PUT");
+  expect(puts.every(item => item.condition === "*")).toBe(true);
+  expect(puts.map(item => item.key)).toEqual([marker, marker, "sync/head", "sync/head"]);
+  const probes = requests.filter(item => item.key === marker);
+  expect(await provider.createFileIfAbsent("next", bytes("ok"))).toBe(true);
+  expect(requests.filter(item => item.key === marker)).toEqual(probes);
+});
+
+it("端点忽略条件时拒绝所有等待的创建，已有业务对象不变", async () => {
+  ignoreCondition = true;
+  objects.set("sync/head", Buffer.from("original"));
+  const writes = await Promise.allSettled(
+    ["head", "other"].map(name => provider.createFileIfAbsent(name, bytes("new")))
+  );
+  expect(writes.map(write => write.status)).toEqual(["rejected", "rejected"]);
+  expect(requests.some(item => item.method === "PUT" && item.key !== marker)).toBe(false);
+  expect(objects.get("sync/head")?.toString()).toBe("original");
+});
+
+it("探测路径已有非空文件时不发起任何写入", async () => {
+  ignoreCondition = true;
+  objects.set(marker, Buffer.from("user data"));
+  await expect(provider.createFileIfAbsent("head", bytes("new"))).rejects.toThrow();
+  expect(requests.some(item => item.method === "PUT")).toBe(false);
+  expect(objects.get(marker)?.toString()).toBe("user data");
+});
+
+it("自定义同步目录含上级路径时，验证与业务请求都不能发出", async () => {
+  const create = async () => openProvider("a/../../b").createFileIfAbsent("head", bytes("new"));
+  await expect(create()).rejects.toThrow();
+  expect(transport).not.toHaveBeenCalled();
+});
+
+it("本机时钟与服务端不一致时，HTTP 日期按服务端时间计算退避", async () => {
+  await expect(provider.createFileIfAbsent("clock-skew", bytes("new"))).rejects.toThrow(
+    /^REPLICA_HTTP_503(?:: Invalid response)?: Retry-After=210$/
+  );
+});
+
+it("业务 409 仅带条件重试，后继冲突保留赢家，持续冲突明确报错", async () => {
+  expect(await provider.createFileIfAbsent("race", bytes("new"))).toBe(false);
+  expect(objects.get("sync/race")?.toString()).toBe("winner");
+  const race = requests.filter(item => item.key === "sync/race" && item.method === "PUT");
+  expect(race.length).toBeGreaterThan(1);
+  await expect(provider.createFileIfAbsent("conflict", bytes("new"))).rejects.toThrow(
+    /^REPLICA_HTTP_409$/
+  );
+  expect(requests.filter(item => item.method === "PUT").every(item => item.condition === "*")).toBe(
+    true
+  );
+});
+
+it("业务创建保留错误状态及退避信号，普通覆盖仍沿用布尔结果", async () => {
+  await expect(provider.createFileIfAbsent("unsupported", bytes("test"))).rejects.toThrow(
+    /^REPLICA_HTTP_400$/
+  );
+  await expect(provider.createFileIfAbsent("denied", bytes("test"))).rejects.toThrow(
+    /^REPLICA_HTTP_403$/
+  );
+  await expect(provider.createFileIfAbsent("busy", bytes("test"))).rejects.toThrow(
+    /^REPLICA_HTTP_503(?:: Invalid response)?: Retry-After=1$/
+  );
   expect(await provider.uploadFile("denied", bytes("test"))).toBe(false);
+});
+
+it("默认 AWS 端点直接发送业务条件写，不创建探测文件", async () => {
+  const writes: { method?: string; path: string; condition: string | null }[] = [];
+  const aws = createS3SyncProvider(
+    {
+      bucket: "bucket",
+      region: "us-east-1",
+      accessKeyId: "test-only",
+      secretAccessKey: "test-only",
+      pathPrefix: "sync",
+    },
+    async (input, init) => {
+      writes.push({
+        method: init?.method,
+        path: new URL(String(input)).pathname,
+        condition: new Headers(init?.headers).get("if-none-match"),
+      });
+      return new Response(null);
+    }
+  );
+  expect(await aws.createFileIfAbsent("head", bytes("data"))).toBe(true);
+  expect(writes).toEqual([{ method: "PUT", path: "/sync/head", condition: "*" }]);
 });
 it("分页在插件内部聚合，列举失败不伪装为空目录", async () => {
   await provider.uploadFile("folder/a", bytes("a"));
