@@ -162,43 +162,37 @@ it("私有桶读写均使用签名，普通覆盖不加条件头", async () => {
       .every(item => item.signed)
   ).toBe(true);
 });
-it("自定义端点的并发首写共用一次条件验证，业务冲突不覆盖已有对象", async () => {
+it("自定义端点并发创建同一对象时只有成功的一方写入", async () => {
+  const values = ["one", "two"];
   const result = await Promise.all(
-    ["one", "two"].map(value => provider.createFileIfAbsent("head", bytes(value)))
+    values.map(value => provider.createFileIfAbsent("head", bytes(value)))
   );
   expect(result.filter(Boolean)).toHaveLength(1);
-  expect(["one", "two"]).toContain(objects.get("sync/head")?.toString());
-  expect(objects.get(marker)).toEqual(Buffer.alloc(0));
-  const puts = requests.filter(item => item.method === "PUT");
-  expect(puts.every(item => item.condition === "*")).toBe(true);
-  expect(puts.map(item => item.key)).toEqual([marker, marker, "sync/head", "sync/head"]);
-  const probes = requests.filter(item => item.key === marker);
-  expect(await provider.createFileIfAbsent("next", bytes("ok"))).toBe(true);
-  expect(requests.filter(item => item.key === marker)).toEqual(probes);
+  expect(objects.get("sync/head")?.toString()).toBe(values[result.indexOf(true)]);
 });
 
-it("端点忽略条件时拒绝所有等待的创建，已有业务对象不变", async () => {
+it("端点忽略条件时仍直接向目标发送条件写入，不额外探测", async () => {
   ignoreCondition = true;
-  objects.set("sync/head", Buffer.from("original"));
-  const writes = await Promise.allSettled(
-    ["head", "other"].map(name => provider.createFileIfAbsent(name, bytes("new")))
-  );
-  expect(writes.map(write => write.status)).toEqual(["rejected", "rejected"]);
-  expect(requests.some(item => item.method === "PUT" && item.key !== marker)).toBe(false);
-  expect(objects.get("sync/head")?.toString()).toBe("original");
+  expect(await provider.createFileIfAbsent("head", bytes("new"))).toBe(true);
+  expect(requests).toMatchObject([{ method: "PUT", key: "sync/head", condition: "*" }]);
+  expect(objects.get("sync/head")?.toString()).toBe("new");
 });
 
-it("探测路径已有非空文件时不发起任何写入", async () => {
-  ignoreCondition = true;
+it("旧探测文件不影响新对象写入，列举时只忽略空标记", async () => {
+  objects.set(marker, Buffer.alloc(0));
+  expect(await provider.listFiles()).toEqual([]);
   objects.set(marker, Buffer.from("user data"));
-  await expect(provider.createFileIfAbsent("head", bytes("new"))).rejects.toThrow();
-  expect(requests.some(item => item.method === "PUT")).toBe(false);
+  expect(await provider.createFileIfAbsent("head", bytes("new"))).toBe(true);
+  expect(requests.some(item => item.key === marker)).toBe(false);
   expect(objects.get(marker)?.toString()).toBe("user data");
+  expect((await provider.listFiles()).map(item => item.path)).toContain(".tau-conditional-write-v1");
 });
 
-it("自定义同步目录含上级路径时，验证与业务请求都不能发出", async () => {
-  const create = async () => openProvider("a/../../b").createFileIfAbsent("head", bytes("new"));
-  await expect(create()).rejects.toThrow();
+it("自定义同步目录含当前或上级路径段时在请求前拒绝条件写入", async () => {
+  for (const prefix of ["a/./b", "a/../../b"])
+    await expect(openProvider(prefix).createFileIfAbsent("head", bytes("new"))).rejects.toThrow(
+      /^REPLICA_CONDITIONAL_WRITE_UNAVAILABLE:/
+    );
   expect(transport).not.toHaveBeenCalled();
 });
 

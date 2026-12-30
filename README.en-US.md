@@ -13,9 +13,7 @@ Sync your Tau notes, conversations, and attachments to S3-compatible storage suc
 
 **Permission denied?** Verify that your access keys are correct, that they have read and write permissions for the bucket, and that **Service endpoint** and **Region** are entered accurately.
 
-**Why is there an empty `.tau-conditional-write-v1` file in my directory?** When you specify a service endpoint, Tau uses this file before the first sync write on each connection to check that the service prevents overwrites. Keep it empty. If you already have a nonempty file with this name, move it to a safe location or choose a dedicated directory.
-
-**Error saying the storage service does not support a write mode?** This means the provider is not fully compatible with Tau's sync mechanism. To protect your data from being overwritten, sync stops automatically instead of forcing a write. Please note the error message and report it to us.
+**How does incremental sync prevent overwrites?** Choose a service that supports conditional writes. Tau asks the service to create a file only if it doesn't already exist. If the service ignores this condition and two devices write to the same file at once, the second write can overwrite the first.
 
 **Can multiple libraries share the same storage location?** No. Use a separate storage location for each library (you can separate them using **Directory**), otherwise data will overwrite each other.
 

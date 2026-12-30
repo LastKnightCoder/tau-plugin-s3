@@ -11,7 +11,7 @@ import { Md5 } from "@smithy/md5-js";
 import type { SyncProvider, RemoteFileInfo } from "@tau/plugins/sync";
 import type { HttpRequest, HttpHandlerOptions } from "@smithy/types";
 
-const writeMarker = ".tau-conditional-write-v1";
+const legacyWriteMarker = ".tau-conditional-write-v1";
 
 class ConditionalHttpError extends Error {
   constructor(
@@ -76,7 +76,6 @@ export class S3SyncProvider implements SyncProvider {
     private readonly config: Config,
     private readonly fetch: typeof globalThis.fetch
   ) {}
-  private conditionCheck?: Promise<void>;
   private client(conditional = false) {
     return new S3Client({
       region: this.config.region,
@@ -232,49 +231,11 @@ export class S3SyncProvider implements SyncProvider {
       }
     }
   }
-  private async checkCondition(client: S3Client) {
-    if (this.prefix.split("/").some(part => part === "." || part === ".."))
-      throw new Error("REPLICA_CONDITIONAL_WRITE_UNAVAILABLE: S3 同步目录不能包含 . 或 .. 路径段");
-    const key = this.key(writeMarker);
-    const empty = new Uint8Array();
-    const inspect = async () => {
-      const object = await client.send(
-        new HeadObjectCommand({ Bucket: this.config.bucket, Key: key })
-      );
-      if (object.ContentLength !== 0)
-        throw new Error(
-          "REPLICA_CONDITIONAL_WRITE_UNAVAILABLE: S3 防覆盖检测路径已被占用，请检查同步目录"
-        );
-    };
-    try {
-      await inspect();
-    } catch (error) {
-      if (!(error instanceof ConditionalHttpError && error.status === 404)) throw error;
-      // 另一设备也可能正在初始化标记。写入前只允许使用已确认为空的专用对象。
-      await this.conditionalPut(client, writeMarker, empty);
-      await inspect();
-    }
-    if (await this.conditionalPut(client, writeMarker, empty))
-      throw new Error("REPLICA_CONDITIONAL_WRITE_UNAVAILABLE: S3 服务未阻止重复写入，已停止同步");
-  }
   async createFileIfAbsent(name: string, content: Uint8Array): Promise<boolean> {
+    if (this.config.endpoint && this.prefix.split("/").some(part => part === "." || part === ".."))
+      throw new Error("REPLICA_CONDITIONAL_WRITE_UNAVAILABLE: S3 同步目录不能包含 . 或 .. 路径段");
     const client = this.client(true);
     try {
-      if (this.config.endpoint) {
-        this.conditionCheck ??= this.checkCondition(client).catch(error => {
-          this.conditionCheck = undefined;
-          if (error instanceof ConditionalHttpError)
-            throw new Error("REPLICA_CONDITIONAL_WRITE_UNAVAILABLE: " + error.message);
-          if (
-            error instanceof Error &&
-            (error.name === "AbortError" ||
-              error.message.startsWith("REPLICA_CONDITIONAL_WRITE_UNAVAILABLE:"))
-          )
-            throw error;
-          throw new Error("REPLICA_CONDITIONAL_WRITE_UNAVAILABLE: 无法验证 S3 防覆盖能力");
-        });
-        await this.conditionCheck;
-      }
       return await this.conditionalPut(client, name, content);
     } finally {
       client.destroy();
@@ -337,7 +298,7 @@ export class S3SyncProvider implements SyncProvider {
             item.Key.endsWith("/") ||
             !item.Key.startsWith(combined) ||
             item.Key === root ||
-            (this.config.endpoint && item.Key === root + writeMarker && item.Size === 0)
+            (this.config.endpoint && item.Key === root + legacyWriteMarker && item.Size === 0)
           )
             continue;
           const relative = item.Key.slice(root.length);
