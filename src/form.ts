@@ -30,6 +30,13 @@ export const form: ProviderFormDeclaration = {
           placeholder: "https://s3.example.com",
         },
         {
+          key: "userAgent",
+          label: messages.ref("location.userAgent"),
+          type: "text",
+          optional: true,
+          description: messages.ref("location.userAgentHint"),
+        },
+        {
           key: "pathPrefix",
           label: messages.ref("location.path"),
           type: "text",

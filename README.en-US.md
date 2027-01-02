@@ -9,9 +9,13 @@ Sync your Tau notes, conversations, and attachments to S3-compatible storage suc
 3. Fill in **Access Key ID**, **Secret Access Key**, **Bucket**, and **Region**. For S3-compatible services such as R2 or MinIO, also fill in **Service endpoint**. If your provider requires a specific **Addressing style**, select it according to their documentation. **Directory** is optional.
 4. Save and test the connection, then go to **Settings → Sync** and select this service to check status, upload, download, or enable automatic sync. Saving settings does not automatically switch your active sync service.
 
+Fill in **Custom User-Agent** only if your storage service requires a specific client identifier, using the value specified by your provider. Otherwise, leave it blank.
+
 ## FAQ
 
 **Permission denied?** Verify that your access keys are correct, that they have read and write permissions for the bucket, and that **Service endpoint** and **Region** are entered accurately.
+
+**What does HTTP 429 or 503 mean?** Your storage service may be throttling requests or temporarily unavailable. When automatic sync is enabled, incremental sync waits before retrying. A full-library upload ends the current attempt and restores local editing; retrying later reuses chunks already uploaded. Avoid repeatedly clicking retry.
 
 **How does incremental sync prevent overwrites?** Choose a service that supports conditional writes. Tau asks the service to create a file only if it doesn't already exist. If the service ignores this condition and two devices write to the same file at once, the second write can overwrite the first.
 

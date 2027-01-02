@@ -7,6 +7,8 @@
   "location.region": "区域",
   "location.endpoint": "服务地址",
   "location.endpointHint": "兼容 S3 的服务（R2、MinIO 等）填写",
+  "location.userAgent": "自定义 User-Agent",
+  "location.userAgentHint": "仅在存储服务要求指定客户端标识时填写",
   "location.path": "目录",
   "style.label": "地址模式",
   "style.path": "路径模式",

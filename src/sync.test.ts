@@ -13,10 +13,11 @@ const requests: {
   key: string;
   signed: boolean;
   condition?: string;
+  userAgent?: string;
 }[] = [];
 const bytes = (value: string) => new TextEncoder().encode(value);
 beforeEach(async () => {
-  transport.mockClear();
+  transport.mockReset().mockImplementation(globalThis.fetch);
   objects.clear();
   requests.length = 0;
   ignoreCondition = false;
@@ -28,6 +29,7 @@ beforeEach(async () => {
       key,
       signed: !!req.headers.authorization,
       condition: req.headers["if-none-match"] as string | undefined,
+      userAgent: req.headers["user-agent"],
     });
     const fail = (status: number, code: string) => {
       res.writeHead(status, { "Content-Type": "application/xml" });
@@ -123,7 +125,7 @@ beforeEach(async () => {
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   provider = openProvider("/sync");
 });
-function openProvider(pathPrefix: string) {
+function openProvider(pathPrefix: string, config: Record<string, unknown> = {}) {
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("test server");
   return createS3SyncProvider(
@@ -135,6 +137,7 @@ function openProvider(pathPrefix: string) {
       secretAccessKey: "test-only",
       urlStyle: "path",
       pathPrefix,
+      ...config,
     },
     transport
   );
@@ -144,6 +147,140 @@ afterEach(async () => {
   await new Promise<void>((resolve, reject) =>
     server.close(error => (error ? reject(error) : resolve()))
   );
+});
+it("客户端标识在读写、分页和删除中一致，留空沿用默认标识", async () => {
+  let defaultUserAgents: (string | undefined)[] = [];
+  for (const userAgent of [undefined, "", "   ", " Tau-Test/1.0 "]) {
+    const sync = openProvider("/sync", { userAgent });
+    requests.length = 0;
+    await sync.uploadFile("a", bytes("a"));
+    await sync.createFileIfAbsent("b", bytes("b"));
+    expect(await sync.fileExists("a")).toBe(true);
+    expect(await sync.downloadFile("a")).toEqual(bytes("a"));
+    expect((await sync.listFiles()).map(file => file.path)).toEqual(["a", "b"]);
+    await sync.deleteObjects(["a", "b"]);
+    await sync.uploadFile("c", bytes("c"));
+    await sync.deleteObjects(["c"]);
+    expect(requests.length).toBeGreaterThan(0);
+    if (userAgent === undefined) defaultUserAgents = requests.map(request => request.userAgent);
+    else if (userAgent === "" || userAgent === "   ")
+      expect(requests.map(request => request.userAgent)).toEqual(defaultUserAgents);
+    else for (const request of requests) expect(request.userAgent).toBe("Tau-Test/1.0");
+  }
+});
+
+it("无效客户端标识在请求前拒绝，首尾控制字符也不能被裁掉", () => {
+  for (const userAgent of [
+    42,
+    null,
+    "\tTau",
+    "Tau\n",
+    "Tau\r\nX-Test: injected",
+    "Tau\0",
+    "Tau\x7f",
+    "陶",
+  ])
+    expect(() => openProvider("/sync", { userAgent })).toThrow();
+  expect(transport).not.toHaveBeenCalled();
+});
+
+const operations: readonly [
+  string,
+  (sync: ReturnType<typeof createS3SyncProvider>) => Promise<unknown>,
+][] = [
+  ["普通上传", sync => sync.uploadFile("object", bytes("content"))],
+  ["条件创建", sync => sync.createFileIfAbsent("object", bytes("content"))],
+  ["下载", sync => sync.downloadFile("object")],
+  ["存在检查", sync => sync.fileExists("object")],
+  ["列举", sync => sync.listFiles()],
+  ["单个删除", sync => sync.deleteObjects(["object"])],
+  ["批量删除", sync => sync.deleteObjects(["object", "other"])],
+];
+
+it.each([429, 503])("所有操作遇到 HTTP %d 只请求一次并释放错误响应", async status => {
+  vi.useFakeTimers();
+  try {
+    for (const [operation, call] of operations) {
+      const responses: Response[] = [];
+      transport.mockReset().mockImplementation(async () => {
+        const response = new Response("private gateway response", {
+          status,
+          headers: { "Retry-After": "180" },
+        });
+        responses.push(response);
+        return response;
+      });
+      await Promise.all([
+        expect(call(provider), operation).rejects.toThrow(
+          new RegExp(`^REPLICA_HTTP_${status}: Retry-After=180$`)
+        ),
+        vi.runAllTimersAsync(),
+      ]);
+      expect(transport, operation).toHaveBeenCalledTimes(1);
+      expect(responses[0].bodyUsed, operation).toBe(true);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  ["90", "Sat, 01 Jan 2000 00:00:00 GMT", ": Retry-After=90"],
+  ["Sat, 01 Jan 2000 00:03:30 GMT", "Sat, 01 Jan 2000 00:00:00 GMT", ": Retry-After=210"],
+  ["Saturday, 01-Jan-00 00:03:30 GMT", "Sat, 01 Jan 2000 00:00:00 GMT", ": Retry-After=210"],
+  ["Sat Jan  1 00:03:30 2000", "Sat, 01 Jan 2000 00:00:00 GMT", ": Retry-After=210"],
+  ["Sat, 01 Jan 2000 00:03:30 GMT", undefined, ": Retry-After=210"],
+  ["Sat, 01 Jan 2000 00:03:30 GMT", "invalid date", ": Retry-After=210"],
+  [undefined, "Sat, 01 Jan 2000 00:00:00 GMT", ""],
+  ["0", "Sat, 01 Jan 2000 00:00:00 GMT", ""],
+  ["-1", "Sat, 01 Jan 2000 00:00:00 GMT", ""],
+  ["1.5", "Sat, 01 Jan 2000 00:00:00 GMT", ""],
+  ["invalid", "Sat, 01 Jan 2000 00:00:00 GMT", ""],
+  ["Foo, 01 Jan 2000 00:03:30 GMT", "Sat, 01 Jan 2000 00:00:00 GMT", ""],
+  ["Fri, 31 Feb 2000 00:03:30 GMT", "Sat, 01 Jan 2000 00:00:00 GMT", ""],
+  ["Sat, 01 Jan 2000 24:00:00 GMT", "Sat, 01 Jan 2000 00:00:00 GMT", ""],
+  ["Fri, 31 Dec 1999 23:59:59 GMT", "Sat, 01 Jan 2000 00:00:00 GMT", ""],
+])("Retry-After %s 只将有效的未来等待传给宿主", async (retryAfter, date, expectedHint) => {
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2000, 0, 1));
+  try {
+    const headers = new Headers();
+    if (retryAfter !== undefined) headers.set("Retry-After", retryAfter);
+    if (date !== undefined) headers.set("Date", date);
+    transport.mockImplementation(async () => new Response(null, { status: 429, headers }));
+    await expect(provider.uploadFile("object", bytes("content"))).rejects.toMatchObject({
+      message: "REPLICA_HTTP_429" + expectedHint,
+    });
+    expect(transport).toHaveBeenCalledTimes(1);
+  } finally {
+    now.mockRestore();
+  }
+});
+
+it("网络与取消异常保持原身份，失败上传不能返回普通拒绝", async () => {
+  for (const error of [
+    new TypeError("fetch failed"),
+    new DOMException("cancelled", "AbortError"),
+  ]) {
+    transport.mockReset().mockRejectedValue(error);
+    await expect(provider.uploadFile("object", bytes("content"))).rejects.toBe(error);
+    expect(transport).toHaveBeenCalledTimes(1);
+  }
+});
+
+it("删除时桶不存在保留状态和服务错误身份，不伪造删除回执", async () => {
+  transport.mockImplementation(
+    async () =>
+      new Response("<Error><Code>NoSuchBucket</Code><Message>missing bucket</Message></Error>", {
+        status: 404,
+        headers: { "Content-Type": "application/xml" },
+      })
+  );
+  await expect(provider.deleteObjects(["object"])).rejects.toMatchObject({
+    name: "NoSuchBucket",
+    message: expect.stringMatching(/^REPLICA_HTTP_404/),
+    $metadata: { httpStatusCode: 404 },
+  });
+  expect(transport).toHaveBeenCalledTimes(1);
 });
 
 it("私有桶读写均使用签名，普通覆盖不加条件头", async () => {
@@ -185,7 +322,9 @@ it("旧探测文件不影响新对象写入，列举时只忽略空标记", asyn
   expect(await provider.createFileIfAbsent("head", bytes("new"))).toBe(true);
   expect(requests.some(item => item.key === marker)).toBe(false);
   expect(objects.get(marker)?.toString()).toBe("user data");
-  expect((await provider.listFiles()).map(item => item.path)).toContain(".tau-conditional-write-v1");
+  expect((await provider.listFiles()).map(item => item.path)).toContain(
+    ".tau-conditional-write-v1"
+  );
 });
 
 it("自定义同步目录含当前或上级路径段时在请求前拒绝条件写入", async () => {
@@ -215,7 +354,7 @@ it("业务 409 仅带条件重试，后继冲突保留赢家，持续冲突明�
   );
 });
 
-it("业务创建保留错误状态及退避信号，普通覆盖仍沿用布尔结果", async () => {
+it("业务创建和普通上传均保留真实失败，限流信号可以到达宿主", async () => {
   await expect(provider.createFileIfAbsent("unsupported", bytes("test"))).rejects.toThrow(
     /^REPLICA_HTTP_400$/
   );
@@ -225,7 +364,11 @@ it("业务创建保留错误状态及退避信号，普通覆盖仍沿用布尔�
   await expect(provider.createFileIfAbsent("busy", bytes("test"))).rejects.toThrow(
     /^REPLICA_HTTP_503(?:: Invalid response)?: Retry-After=1$/
   );
-  expect(await provider.uploadFile("denied", bytes("test"))).toBe(false);
+  await expect(provider.uploadFile("denied", bytes("test"))).rejects.toMatchObject({
+    name: "AccessDenied",
+    message: expect.stringMatching(/^REPLICA_HTTP_403/),
+    $metadata: { httpStatusCode: 403 },
+  });
 });
 
 it("默认 AWS 端点直接发送业务条件写，不创建探测文件", async () => {

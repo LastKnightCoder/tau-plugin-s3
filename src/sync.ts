@@ -13,18 +13,39 @@ import type { HttpRequest, HttpHandlerOptions } from "@smithy/types";
 
 const legacyWriteMarker = ".tau-conditional-write-v1";
 
-class ConditionalHttpError extends Error {
+function httpDate(value: string) {
+  const timestamp = Date.parse(value.endsWith(" GMT") ? value : value + " GMT");
+  if (!Number.isFinite(timestamp)) return NaN;
+  const date = new Date(timestamp);
+  const standard = date.toUTCString();
+  const [weekday, day, month, year, time] = standard.split(" ");
+  if (year.length !== 4) return NaN;
+  const fullWeekday = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+  ][date.getUTCDay()];
+  const obsolete = `${fullWeekday}, ${day}-${month}-${year.slice(-2)} ${time} GMT`;
+  const ascii = `${weekday.slice(0, 3)} ${month} ${String(date.getUTCDate()).padStart(2, " ")} ${time} ${year}`;
+  return [standard, obsolete, ascii].includes(value) ? timestamp : NaN;
+}
+
+class S3HttpError extends Error {
   constructor(
     readonly status: number,
     headers: Headers
   ) {
     const retry = headers.get("Retry-After")?.trim();
-    const serverTime = Date.parse(headers.get("Date") ?? "");
+    const serverTime = httpDate(headers.get("Date") ?? "");
     const now = Number.isFinite(serverTime) ? serverTime : Date.now();
     const seconds =
       retry && /^\d+$/.test(retry)
         ? Number(retry)
-        : Math.ceil((Date.parse(retry ?? "") - now) / 1000);
+        : Math.ceil((httpDate(retry ?? "") - now) / 1000);
     const hint =
       (status === 429 || status === 503) && Number.isSafeInteger(seconds) && seconds > 0
         ? ": Retry-After=" + seconds
@@ -55,6 +76,7 @@ interface Config {
   bucket: string;
   region: string;
   endpoint?: string;
+  userAgent?: string;
   urlStyle?: "path" | "virtualHosted";
   pathPrefix: string;
 }
@@ -65,8 +87,12 @@ function parse(value: unknown): Config {
   for (const field of ["accessKeyId", "secretAccessKey", "bucket", "region"])
     if (typeof config[field] !== "string" || !config[field])
       throw new Error("请填写S3凭据、桶和区域");
+  const userAgent = config.userAgent;
+  if (userAgent !== undefined && (typeof userAgent !== "string" || /[^\x20-\x7e]/.test(userAgent)))
+    throw new Error("自定义 User-Agent 必须使用不含控制字符的 ASCII 文本");
   return {
     ...(config as unknown as Config),
+    userAgent: typeof userAgent === "string" ? userAgent.trim() || undefined : undefined,
     pathPrefix: typeof config.pathPrefix === "string" ? config.pathPrefix : "",
   };
 }
@@ -77,9 +103,9 @@ export class S3SyncProvider implements SyncProvider {
     private readonly fetch: typeof globalThis.fetch
   ) {}
   private client(conditional = false) {
-    return new S3Client({
+    const client = new S3Client({
       region: this.config.region,
-      ...(conditional ? { maxAttempts: 1 } : {}),
+      maxAttempts: 1,
       credentials: {
         accessKeyId: this.config.accessKeyId,
         secretAccessKey: this.config.secretAccessKey,
@@ -101,6 +127,7 @@ export class S3SyncProvider implements SyncProvider {
           }
           const headers = new Headers(request.headers);
           headers.delete("host");
+          if (this.config.userAgent) headers.set("user-agent", this.config.userAgent);
           const body =
             request.body instanceof Uint8Array
               ? new Blob([new Uint8Array(request.body)])
@@ -112,9 +139,9 @@ export class S3SyncProvider implements SyncProvider {
             signal: options.abortSignal as AbortSignal | undefined,
           });
           // 兼容端点可能只返回状态码，不让 SDK 的响应解析掩盖失败原因。
-          if (conditional && !response.ok) {
+          if (!response.ok && (conditional || response.status === 429 || response.status === 503)) {
             await response.body?.cancel().catch(() => undefined);
-            throw new ConditionalHttpError(response.status, response.headers);
+            throw new S3HttpError(response.status, response.headers);
           }
           const empty = request.method === "HEAD" || (request.method === "PUT" && response.ok);
           if (empty) await response.body?.cancel().catch(() => undefined);
@@ -128,6 +155,30 @@ export class S3SyncProvider implements SyncProvider {
         },
       },
     });
+    client.middlewareStack.add(
+      next => async args => {
+        try {
+          return await next(args);
+        } catch (error) {
+          if (error instanceof Error && !(error instanceof S3HttpError) && "$metadata" in error) {
+            const metadata = error.$metadata;
+            if (metadata && typeof metadata === "object" && "httpStatusCode" in metadata) {
+              const status = metadata.httpStatusCode;
+              if (
+                typeof status === "number" &&
+                Number.isInteger(status) &&
+                status >= 400 &&
+                status < 600
+              )
+                error.message = "REPLICA_HTTP_" + status + ": " + error.name;
+            }
+          }
+          throw error;
+        }
+      },
+      { step: "initialize", name: "s3HttpErrors" }
+    );
+    return client;
   }
   private get prefix() {
     return this.config.pathPrefix.replace(/^\/+|\/+$/g, "");
@@ -193,9 +244,8 @@ export class S3SyncProvider implements SyncProvider {
     if (keys.size) throw new Error("REPLICA_DELETE_UNCONFIRMED");
   }
   async uploadFile(name: string, content: Uint8Array): Promise<boolean> {
-    let client: S3Client | undefined;
+    const client = this.client();
     try {
-      client = this.client();
       await client.send(
         new PutObjectCommand({
           Bucket: this.config.bucket,
@@ -204,10 +254,8 @@ export class S3SyncProvider implements SyncProvider {
         })
       );
       return true;
-    } catch {
-      return false;
     } finally {
-      client?.destroy();
+      client.destroy();
     }
   }
   private async conditionalPut(client: S3Client, name: string, content: Uint8Array) {
@@ -223,7 +271,7 @@ export class S3SyncProvider implements SyncProvider {
         );
         return true;
       } catch (error) {
-        if (error instanceof ConditionalHttpError) {
+        if (error instanceof S3HttpError) {
           if (error.status === 412) return false;
           if (error.status === 409 && attempt < 2) continue;
         }

@@ -7,6 +7,8 @@
   "location.region": "Region",
   "location.endpoint": "Service endpoint",
   "location.endpointHint": "Set this for an S3-compatible service such as R2 or MinIO",
+  "location.userAgent": "Custom User-Agent",
+  "location.userAgentHint": "Only set this if your storage service requires a specific client identifier",
   "location.path": "Directory",
   "style.label": "Addressing style",
   "style.path": "Path style",
